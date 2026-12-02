@@ -27,9 +27,13 @@ const nonce = (size: Number = 8): string =>
 
 const fetch = require('node-fetch')
 
-//the registered one
-const APP_ID = 'SsgewdgY5EHXEFIx6wAsmqf7dBE71c8i'
-const APP_SECRET = 'oqqaAV5qMu2AWRqkl6Df2GltfkDxuKse'
+//the registered one, used unless the user configures their own app
+const DEFAULT_APP_ID = 'SsgewdgY5EHXEFIx6wAsmqf7dBE71c8i'
+const DEFAULT_APP_SECRET = 'oqqaAV5qMu2AWRqkl6Df2GltfkDxuKse'
+
+// refresh the access token this long before it expires, checking this often
+const REFRESH_MARGIN = 7 * 24 * 60 * 60 * 1000
+const REFRESH_CHECK_INTERVAL = 6 * 60 * 60 * 1000
 
 //const APP_ID = 'unD0YlKmlbBtUGkaOQt0OywX7sGmzHat'
 //const APP_SECRET = 'NGMMshHMBCkWfy0Hwkiskw7iP07UHLGm'
@@ -61,14 +65,31 @@ export default function (app: any) {
   let wsPingInterval: any
   let pending: any = {}
   let browser: any
+  let APP_ID = DEFAULT_APP_ID
+  let APP_SECRET = DEFAULT_APP_SECRET
+  let refreshTimer: any
+  let oauthState: string | undefined
+
+  function setAppCredentials (options: any) {
+    const id = options?.appId && String(options.appId).trim()
+    const secret = options?.appSecret && String(options.appSecret).trim()
+    APP_ID = id && secret ? id : DEFAULT_APP_ID
+    APP_SECRET = id && secret ? secret : DEFAULT_APP_SECRET
+  }
 
   const plugin: Plugin = {
     start: function (properties: any) {
       props = properties
+      setAppCredentials(props)
       openConnection()
+      refreshTimer = setInterval(refreshTokenIfNeeded, REFRESH_CHECK_INTERVAL)
     },
 
     stop: function () {
+      if (refreshTimer) {
+        clearInterval(refreshTimer)
+        refreshTimer = undefined
+      }
       wsClient = undefined
       client = undefined
       if (ws) {
@@ -92,13 +113,30 @@ export default function (app: any) {
     schema: () => {
       const schema: any = {
         type: 'object',
-        required: ['authInfo'],
         properties: {
+          appId: {
+            type: 'string',
+            title: 'eWeLink App ID',
+            description:
+              'Optional. The App ID of your own app at https://dev.ewelink.cc (see the plugin README). Leave blank to use the built-in one.'
+          },
+          appSecret: {
+            type: 'string',
+            title: 'eWeLink App Secret',
+            description: 'Optional. The App Secret of that same app.'
+          },
+          redirectUrl: {
+            type: 'string',
+            title: 'eWeLink Redirect URL',
+            description:
+              'The Redirect URL registered in your eWeLink app, pointing at this server, e.g. http://localhost:3000/plugins/signalk-sonoff-ewelink/oauth. Then open /plugins/signalk-sonoff-ewelink/login on this server to log in.'
+          },
           authInfo: {
             type: 'string',
             lines: 10,
             title: 'Authentication Info',
-            description: 'See plugin README'
+            description:
+              'Filled in by the eWeLink login (see the plugin README), or paste a token JSON here.'
           },
           lanMode: {
             type: 'boolean',
@@ -297,6 +335,153 @@ export default function (app: any) {
         })
       }
       return uiSchema
+    },
+
+    registerWithRouter: (router: any) => {
+      // Start the eWeLink OAuth login. Apps created today at
+      // dev.ewelink.cc (Standard Role) can only get a token this way.
+      router.get('/login', (req: any, res: any) => {
+        const options = currentOptions()
+        if (!options.redirectUrl) {
+          res
+            .status(400)
+            .send(
+              'Set "eWeLink Redirect URL" in the plugin configuration first, see the plugin README.'
+            )
+          return
+        }
+        setAppCredentials(options)
+        const loginClient = new eWeLink.WebAPI({
+          appId: APP_ID,
+          appSecret: APP_SECRET,
+          region: options.region || 'us'
+        })
+        oauthState = nonce(16)
+        res.redirect(
+          loginClient.oauth.createLoginUrl({
+            redirectUrl: options.redirectUrl,
+            state: oauthState
+          })
+        )
+      })
+
+      // eWeLink sends the browser back here with a short-lived code.
+      router.get('/oauth', async (req: any, res: any) => {
+        const { code, region, state } = req.query
+        if (!code || !state || state !== oauthState) {
+          res
+            .status(400)
+            .send('Unknown or expired login, open /plugins/signalk-sonoff-ewelink/login again.')
+          return
+        }
+        oauthState = undefined
+        const options = currentOptions()
+        setAppCredentials(options)
+        try {
+          const loginClient = new eWeLink.WebAPI({
+            appId: APP_ID,
+            appSecret: APP_SECRET,
+            region: region || 'us'
+          })
+          const resp = await loginClient.oauth.getToken({
+            region: region || 'us',
+            redirectUrl: options.redirectUrl,
+            code
+          })
+          if (resp.error !== 0 || !resp.data) {
+            throw new Error(resp.msg || `error ${resp.error}`)
+          }
+          const now = Date.now()
+          const tokenInfo = {
+            accessToken: resp.data.accessToken,
+            refreshToken: resp.data.refreshToken,
+            atExpiredTime: resp.data.atExpiredTime || now + 29 * 24 * 60 * 60 * 1000,
+            rtExpiredTime: resp.data.rtExpiredTime || now + 59 * 24 * 60 * 60 * 1000,
+            region: region || 'us'
+          }
+          options.authInfo = JSON.stringify(tokenInfo, null, 2)
+          app.savePluginOptions(options, (err: any) => {
+            if (err) {
+              app.error(err)
+            }
+          })
+          if (props) {
+            plugin.stop()
+            props = options
+            plugin.start(props)
+          }
+          res.send(
+            '<p>eWeLink login complete. The token is saved in the plugin configuration; you can close this page.</p>'
+          )
+        } catch (err) {
+          error(err)
+          res.status(500).send(`eWeLink login failed: ${err.message}`)
+        }
+      })
+    }
+  }
+
+  function currentOptions (): any {
+    if (props) {
+      return { ...props }
+    }
+    const saved = app.readPluginOptions ? app.readPluginOptions() : {}
+    return { ...(saved?.configuration || {}) }
+  }
+
+  async function refreshToken (tokenInfo: any): Promise<boolean> {
+    const resp = await client.user.refreshToken({
+      rt: tokenInfo.refreshToken
+    })
+    if (resp.error !== 0) {
+      app.error(`error refreshing token: ${resp.msg}`)
+      return false
+    }
+    debug('updating token info')
+    const currentTime = new Date().getTime()
+
+    tokenInfo.accessToken = resp.data.at
+    tokenInfo.refreshToken = resp.data.rt
+    client.at = resp.data.at
+    if (wsClient) {
+      wsClient.at = resp.data.at
+    }
+
+    if (resp.data.atExpiredTime) {
+      tokenInfo.atExpiredTime = resp.data.atExpiredTime
+    } else {
+      tokenInfo.atExpiredTime = currentTime + 24 * 60 * 60 * 1000 * 29
+    }
+    if (resp.data.rtExpiredTime) {
+      tokenInfo.rtExpiredTime = resp.data.rtExpiredTime
+    } else {
+      tokenInfo.rtExpiredTime = currentTime + 24 * 60 * 60 * 1000 * 59
+    }
+
+    props.authInfo = JSON.stringify(tokenInfo, null, 2)
+    app.savePluginOptions(props, (err: any) => {
+      if (err) {
+        app.error(err)
+      }
+    })
+    return true
+  }
+
+  // The token used to be refreshed only when the plugin started, so a
+  // server running for more than the refresh token's life (about 60 days)
+  // needed a new login. Refresh it while running instead.
+  async function refreshTokenIfNeeded () {
+    if (!client || !props?.authInfo) {
+      return
+    }
+    try {
+      const tokenInfo = JSON.parse(props.authInfo)
+      if (tokenInfo.atExpiredTime - Date.now() < REFRESH_MARGIN) {
+        debug('token expires soon, refreshing...')
+        await refreshToken(tokenInfo)
+      }
+    } catch (err) {
+      error(err)
     }
   }
 
@@ -320,9 +505,9 @@ export default function (app: any) {
 
     lanInfoPath = path.join(app.getDataDirPath(), 'lan-info.json')
 
-    if (props.authInfo === undefined) {
+    if (!props.authInfo || String(props.authInfo).trim() === '') {
       app.setPluginError(
-        'Please enter your authentication info, See the Plugin README'
+        'Please log in to eWeLink or enter your authentication info, see the Plugin README'
       )
       return
     }
@@ -354,40 +539,9 @@ export default function (app: any) {
     client.setUrl(tokenInfo.region)
     client.appSecret = APP_SECRET
 
-    const currentTime = new Date().getTime()
-
-    if (tokenInfo.atExpiredTime <= currentTime) {
+    if (tokenInfo.atExpiredTime <= new Date().getTime()) {
       debug('token has expired, refreshing...')
-      const resp = await client.user.refreshToken({
-        rt: tokenInfo.refreshToken
-      })
-      if (resp.error !== 0) {
-        app.error(`error refreshing token: ${resp.msg}`)
-      } else {
-        debug('updating token info')
-
-        tokenInfo.accessToken = resp.data.at
-        tokenInfo.refreshToken = resp.data.rt
-        client.at = resp.data.at
-
-        if (resp.data.atExpiredTime) {
-          tokenInfo.atExpiredTime = resp.data.atExpiredTime
-        } else {
-          tokenInfo.atExpiredTime = currentTime + 24 * 60 * 60 * 1000 * 29
-        }
-        if (resp.data.rtExpiredTime) {
-          tokenInfo.rtExpiredTime = resp.data.rtExpiredTime
-        } else {
-          tokenInfo.rtExpiredTime = currentTime + 24 * 60 * 60 * 1000 * 59
-        }
-
-        props.authInfo = JSON.stringify(tokenInfo, null, 2)
-        app.savePluginOptions(props, (err: any) => {
-          if (err) {
-            app.error(err)
-          }
-        })
-      }
+      await refreshToken(tokenInfo)
     }
 
     let fam
@@ -1287,6 +1441,7 @@ interface Plugin {
   description: string
   schema: any
   uiSchema: any
+  registerWithRouter?: (router: any) => void
 }
 
 const l1Light = 59
