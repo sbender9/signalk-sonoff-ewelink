@@ -6,9 +6,21 @@ Support for eWeLink switches running the factory firmware.
 Devices must first be added using the eWeLink app.
 
 ### Authentication Setup
-To configure authentication, go to [http://ewelink.scottbender.net:8000/login] and enter your ewelink login information. 
 
-The resulting page should look something like:
+#### Option A: your own eWeLink app (recommended)
+
+eWeLink expires developer apps from time to time, including the one built into this plugin. With your own free app the plugin logs in by itself:
+
+1. Create a free account at https://dev.ewelink.cc and, in the console, create an app (type OAuth2.0, Standard Role).
+2. As its Redirect URL enter this server's login address, for example `http://localhost:3000/plugins/signalk-sonoff-ewelink/oauth` (use the address you open Signal K with).
+3. In the plugin configuration fill in **eWeLink App ID**, **eWeLink App Secret** and the same **eWeLink Redirect URL**, and save.
+4. Open `http://localhost:3000/plugins/signalk-sonoff-ewelink/login` in a browser where you are logged in to Signal K, log in with your eWeLink account and authorise the app.
+
+The token is saved in "Authentication Info" and refreshed by the plugin while it runs, so it does not expire as long as the server is on. If the server is off for longer than the refresh token lasts (about 60 days), open the login page again.
+
+#### Option B: paste a token
+
+Get a token at [http://ewelink.scottbender.net:8000/login], or anywhere else, and paste it into "Authentication Info". It looks like:
 
 ```
 {
@@ -20,7 +32,7 @@ The resulting page should look something like:
 }
 ```
 
-Copy and paste this into the plugin configuration.
+A token made with your own app (Option A) needs that app's App ID and App Secret in the configuration too.
 
 Note that you can only have one accessToken per ewelink account, so If you multiple sk servers running this, make sure you use the same auth info.
 
