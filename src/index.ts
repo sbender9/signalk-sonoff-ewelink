@@ -583,8 +583,10 @@ export default function (app: any) {
     }
 
     try {
+      // Long payloads (multi-channel devices) are split over data1..data4
+      const data = [1, 2, 3, 4].map(i => txt[`data${i}`] || '').join('')
       const info = lanClient.decrypt(
-        txt.data1,
+        data,
         crypto
           .createHash('md5')
           .update(device.devicekey)
